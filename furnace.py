@@ -237,25 +237,39 @@ def disablePelletFeed(_state):
     global pi
     global client
     global state_topic
-    global verbose
     global PIN_CTL1
 
-    # This operates GPIO(PIN_CTL1) connected to an NC relay contact,
-    #   default (0) is to allow normal operation.
-    #   setting to 1 disables the pellet feed.
-    #   setting to 10 is used to force the HA toggle OFF in addition to GPIO off.
+    # PIN_CTL1 drives an NC relay.
+    #   0 leaves the pellet feed under the stove's own control.
+    #   1 disables the pellet feed.
+    #   10 writes 0 and publishes the HA toggle OFF.
+    # MQTT is not a safety cutoff. Keep a separate hardware limit that
+    # can stop the feed if the Pi or the broker fails.
 
     if _state == 1:
-        pi.write(PIN_CTL1, 1)  # Turn OFF the pellet feed
-    elif _state == 10:
-        client.publish(state_topic[0], 0, 1, False) # Ensure HA Toggle matches relay state
-        if verbose: # Troubleshooting print
-            print('==> HA Pellet feed disable state set to OFF')
+        _level = 1  # Turn OFF the pellet feed
     else:
-        pi.write(PIN_CTL1, 0)  # Set the pellet feed to internal normal operation
+        _level = 0  # Feed allowed, including the startup/shutdown state 10
 
-    if verbose: # Troubleshooting print
-        print('==> GPIO {0} set to {1}'.format(PIN_CTL1, pi.read(PIN_CTL1)))
+    _write_rc = pi.write(PIN_CTL1, _level)
+    _read = pi.read(PIN_CTL1)
+    if _write_rc != 0 or _read != _level:
+        print('==> GPIO {0} write failed: requested {1}, rc={2}, read={3}'.format(
+            PIN_CTL1, _level, _write_rc, _read))
+    else:
+        print('==> GPIO {0} set to {1}'.format(PIN_CTL1, _read))
+
+    if _state == 10:
+        # Publish after the pin write so HA reports the level just written.
+        (_pub_rc, _mid) = client.publish(state_topic[0], 0, 1, False)
+        if _pub_rc == mqtt.MQTT_ERR_SUCCESS:
+            print('==> HA pellet feed disable state set to OFF')
+        elif _pub_rc == mqtt.MQTT_ERR_NO_CONN:
+            # QoS 1 keeps this message queued; paho sends it after connect.
+            print('==> HA pellet feed disable state queued until MQTT connects')
+        else:
+            print('==> HA pellet feed disable publish failed, result {0}: {1}'.format(
+                _pub_rc, mqtt.error_string(_pub_rc)))
 
 # Subroutine to send results to MQTT
 def mqttSend():
@@ -284,8 +298,13 @@ def mqttSend():
             print('Date Time:   {0}'.format(_currentdate))
             print('MQTT Update result {0}'.format(_result1))
 
-        if _result1 == 1:
-            raise ValueError('Result message from MQTT was not 0')
+        # paho returns 0 when the publish was accepted. 1 is only MQTT_ERR_NOMEM.
+        # A dropped connection returns MQTT_ERR_NO_CONN (4) and must reconnect too.
+        if _result1 != mqtt.MQTT_ERR_SUCCESS:
+            raise ValueError(
+                'MQTT publish failed with result {0}: {1}'.format(
+                    _result1, mqtt.error_string(_result1)))
+
 
     except Exception as _e:
         # Error appending data, most likely because credentials are stale.
@@ -299,6 +318,46 @@ def mqttSend():
         time.sleep(2)
         mqttConnect()
         pass
+
+# Called on the first connect and on every automatic reconnect.
+# paho-mqtt 1.6 defaults clean_session to True, and loop_start() reconnects
+# without resending subscriptions. Subscribe here or pellet commands stop
+# while sensor publishes continue.
+def on_connect(_client, _userdata, _flags, _rc):
+    global state_topic
+
+    if _rc != 0:
+        print('MQTT connect failed, result {0}: {1}'.format(
+            _rc, mqtt.connack_string(_rc)))
+        return
+
+    _session = 0
+    if isinstance(_flags, dict):
+        _session = _flags.get('session present', 0)
+    print('MQTT connected, session present={0}'.format(_session))
+
+    (_sub_rc, _mid) = _client.subscribe(state_topic[0], 2)
+    if _sub_rc != mqtt.MQTT_ERR_SUCCESS:
+        print('MQTT subscribe failed for {0}, result {1}: {2}'.format(
+            state_topic[0], _sub_rc, mqtt.error_string(_sub_rc)))
+    else:
+        print('MQTT subscribing to {0} qos 2, mid {1}'.format(state_topic[0], _mid))
+
+def on_subscribe(_client, _userdata, _mid, _granted_qos):
+    _rejected = [q for q in _granted_qos if q not in (0, 1, 2)]
+    if _rejected:
+        print('==> MQTT subscribe rejected, mid={0} granted_qos={1}'.format(
+            _mid, _granted_qos))
+    else:
+        print('==> MQTT subscribe acknowledged, mid={0} granted_qos={1}'.format(
+            _mid, _granted_qos))
+
+def on_disconnect(_client, _userdata, _rc):
+    if _rc == 0:
+        print('MQTT disconnected.')
+    else:
+        print('MQTT connection lost, result {0}: {1}. Will resubscribe on reconnect.'.format(
+            _rc, mqtt.error_string(_rc)))
 
 # Subroutine to connect to MQTT
 #  Thanks to help from http://www.steves-internet-guide.com/into-mqtt-python-client/
@@ -332,7 +391,10 @@ def mqttConnect():
     print('Connecting to MQTT on {0} {1}'.format(HOST,PORT))
     client.disable_logger()  # Saves wear on SD card Memory.  Remove as needed for troubleshooting
     client.username_pw_set(USER, PWD) # deactivate if not needed
-    client.on_message=on_message #attach function to callback
+    client.on_connect = on_connect
+    client.on_disconnect = on_disconnect
+    client.on_subscribe = on_subscribe
+    client.on_message = on_message #attach function to callback
     client.connect(HOST, PORT, keepalive=60)
     client.loop_start()
     client.publish(LWT, "Online", 1, True)
@@ -346,36 +408,23 @@ def mqttConnect():
     client.publish(CONFIG_TC6, json.dumps(payload_TC6config), 1, True)
 
     client.publish(CONFIG_CTL1, json.dumps(payload_CTL1config), 1, False)
-    client.subscribe(state_topic[0], 2) #subscribe to the disable pellet feed topic
+    # Pellet-command subscribe runs in on_connect, including after a reconnect.
 
 # MQTT message callback & Write GPIO to disable/enable pellet feed
 #  Thanks to help from http://www.steves-internet-guide.com/into-mqtt-python-client/
 def on_message(_client, _userdata, _message):
-    global verbose
+    _payload = _message.payload
+    print('==> pellet command received: topic={0} payload={1} qos={2} retain={3}'.format(
+        _message.topic, _payload, _message.qos, _message.retain))
 
     try:
-        _result = int(_message.payload.decode('utf-8')) 
+        _result = int(_payload.decode('utf-8'))
+    except Exception as _e:
+        # Leave the GPIO unchanged when the payload is not 0, 1, or 10.
+        print('==> Subscriber error: ' + str(_e))
+        return
 
-        if verbose: # Troubleshooting print
-            print('==> message received: ' + str(_result))
-            print('==> message topic=',_message.topic)
-            print('==> message qos=',_message.qos)
-            print('==> message retain flag=',_message.retain)
-
-        # Set the GPIO pin to disable or enable the pellet feed
-        if  isinstance(_result, int):
-            disablePelletFeed(_result)
-        else:
-            disablePelletFeed(0)
-
-    except RuntimeError as _e:
-        # Missing data in the subscribed topic
-        print('==> Subscriber error: ' + str(_e.args[0]))
-        print('==> message received: ' + str(_result))
-        print('==> message topic=',_message.topic)
-        print('==> message qos=',_message.qos)
-        print('==> message retain flag=',_message.retain)
-        pass
+    disablePelletFeed(_result)
 
 # Read parameters from MYsecrets.yaml
 LOOP = MYs["MAIN"]["LOOP"]
@@ -411,7 +460,9 @@ if verbose: # Troubleshooting print
     print("LWT = %s" % LWT)
     print("===============================")
 
-# Create MQTT client
+# Create MQTT client.
+# paho-mqtt 1.6 uses clean_session=True when that argument is omitted, so the
+# broker drops subscriptions on disconnect. on_connect subscribes again.
 client_id = f'{D_ID}-mqtt-{random.randint(0, 1000)}'
 client = mqtt.Client(client_id)
 if verbose: # Troubleshooting print
