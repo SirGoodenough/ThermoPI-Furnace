@@ -74,12 +74,21 @@ def read_temp_raw(_device_file):
     _f.close()
     return _lines
 
-# Pulling temp from one wire file
+# Pulling temp from one wire file.
+# A sensor that never answers YES used to sit in this loop forever.
+# The process stayed up, so systemd did not restart it and later sensors
+# were never read. Give the conversion about 2 seconds, then let the
+# caller skip this sensor and keep going.
 def read_temp(_device_file):
+    _deadline = time.time() + 2.0
     _lines = read_temp_raw(_device_file)
-    while _lines[0].strip()[-3:] != 'YES':
+    while len(_lines) < 1 or _lines[0].strip()[-3:] != 'YES':
+        if time.time() >= _deadline:
+            raise ValueError('1-wire did not return YES within 2 seconds')
         time.sleep(0.2)
         _lines = read_temp_raw(_device_file)
+    if len(_lines) < 2:
+        raise ValueError('1-wire reading missing temperature line')
     _equals_pos = _lines[1].find('t=')
     if _equals_pos != -1:
         _temp_string = _lines[1][_equals_pos+2:]
@@ -96,56 +105,78 @@ def tempHumid():
     global temp
     global humidity
     global verbose
-    _l = 0
+
+    # Returned status from DHT.sensor.read():
+    # 0 DHT_GOOD, 1 DHT_BAD_CHECKSUM, 2 DHT_BAD_DATA, 3 DHT_TIMEOUT
+    _wStatus = ("DHT_GOOD:0", "DHT_BAD_CHECKSUM:1", "DHT_BAD_DATA:2", "DHT_TIMEOUT:3")
+    _status = None
+    _tempC = None
+    _humidityI = None
+    _d = None
 
     try:
-        while _l < 5:  # Try up to 5 times to get a valid reading
-            _l += 1
-                # list[count] is the GPIO number for the DHT sensor
+        # A bad reading used to raise immediately, so the 5 tries never happened
+        # and pigpio was restarted on the first glitch. Keep trying, and only
+        # restart pigpio after all 5 attempts fail.
+        for _l in range(1, 6):
+            _sensor = None
+            try:
+                # list[count] is the GPIO number for the DHT sensor.
                 # Remove the pullup/down resistor to get a clean reading.
-            pi.set_pull_up_down(list[count], pigpio.PUD_OFF)
-            time.sleep(0.5)  # Short delay to allow the sensor to settle
-                # Read the sensor
-            _d = DHT.sensor(pi, list[count]).read()
-                # Results
-            _status = _d[2]
-            _tempC = _d[3]
-            _humidityI = _d[4]
-            _wStatus = ("DHT_GOOD:0", "DHT_BAD_CHECKSUM:1", "DHT_BAD_DATA:2", "DHT_TIMEOUT:3")
-            """
-                The returned data (_d) is a tuple of timestamp, GPIO, status,
-                temperature, and humidity.
-
-                The status will be one of:
-                0 DHT_GOOD (a good reading)
-                1 DHT_BAD_CHECKSUM (received data failed checksum check)
-                2 DHT_BAD_DATA (data received had one or more invalid values)
-                3 DHT_TIMEOUT (no response from sensor)
-            """
-            if _status != 0 or _humidityI is None or _humidityI > 100.0 or _tempC is None or _tempC > 150.0 or _tempC < 4.44:
-                raise ValueError('Status error or Bad Value ')         # Round to .1
-            else:
-                _l = 10  # Exit the retry loop
+                pi.set_pull_up_down(list[count], pigpio.PUD_OFF)
+                time.sleep(0.5)  # Short delay to allow the sensor to settle
+                # Each DHT.sensor() registers a pigpio callback. Cancel it
+                # before the next try, or callbacks pile up for the life of
+                # the process and later reads start failing.
+                _sensor = DHT.sensor(pi, list[count])
+                _d = _sensor.read()
+                _status = _d[2]
+                _tempC = _d[3]
+                _humidityI = _d[4]
+                _bad = (
+                    _status != 0
+                    or _humidityI is None
+                    or _humidityI > 100.0
+                    or _tempC is None
+                    or _tempC > 150.0
+                    or _tempC < 4.44
+                )
+                if not _bad:
+                    break
+                print('DHT attempt {0} of 5 rejected, status {1} temp {2} humidity {3}'.format(
+                    _l, _wStatus[_status], _tempC, _humidityI))
+            except Exception as _e:
+                print('DHT attempt {0} of 5 failed: {1}'.format(_l, _e))
+            finally:
+                if _sensor is not None:
+                    _sensor.cancel()
+            if _l < 5:
+                time.sleep(1.5)
+        else:
+            raise ValueError('Status error or Bad Value')
 
         temp = round((9.0/5.0 * _tempC + 32.0), 1)  # Conversion to F & round to .1
-        humidity = round(_humidityI, 1)    
+        humidity = round(_humidityI, 1)
 
         if verbose: # Troubleshooting print
             print("{:.3f} {:2d} {} {:3.1f} F {:3.1f} %".format(_d[0], _d[1], _wStatus[_d[2]], temp, humidity))
 
     except Exception as _e:
-        # Errors happen fairly often, DHT's are hard to read, just try again
-        print('DHT reading error: ' + str(_e.args[0]))
-        print('Status: {0} Bad Reading {1} {2}'.format(_wStatus[_status], _tempC, _humidityI))
+        # All 5 tries failed. Restart pigpio and skip this reading.
+        # pgioInit() also runs disablePelletFeed(10), so a failed DHT
+        # still clears a pellet-feed disable from Home Assistant.
+        print('DHT reading error: ' + str(_e))
+        _status_name = _status
+        if isinstance(_status, int) and 0 <= _status < len(_wStatus):
+            _status_name = _wStatus[_status]
+        print('Status: {0} Bad Reading {1} {2}'.format(_status_name, _tempC, _humidityI))
         pi.stop()
         pgioInit()  # Re-initialize pigpio to clear any issues with the DHT reading
         time.sleep(1.5)  # Short delay before trying again
         pass
-    """
     # Skip to the next reading if a valid measurement couldn't be taken.
-    # This might happen if the CPU is under a lot of load and the sensor
+    # This might happen if the CPU is under a load and the sensor
     # can't be reliably read (timing is critical to read the sensor).
-    """
 
 """
 Subroutine look up 1 Wire temp(s)
@@ -428,6 +459,11 @@ def on_message(_client, _userdata, _message):
 
 # Read parameters from MYsecrets.yaml
 LOOP = MYs["MAIN"]["LOOP"]
+# Six sensors share one loop, so each sensor publishes every 6 * LOOP seconds.
+# Keep the Home Assistant value for two of those gaps plus a minute. A fixed
+# 400 seconds expires the sensor while it is still being read if LOOP is
+# raised past about 65, and it also expires a sensor after one missed pass.
+EXPIRE_AFTER = int(LOOP) * 12 + 60
 HOST = MYs["MAIN"]["HOST"]
 PORT = MYs["MAIN"]["PORT"]
 USER = MYs["MAIN"]["USER"]
@@ -612,7 +648,7 @@ payloadH_TH1config = {
     "unit_of_meas": "%",
     "dev_cla":"humidity",
     "frc_upd": True,
-    'exp_aft': 400,
+    'exp_aft': EXPIRE_AFTER,
     "val_tpl": "{{ value_json.humidity }}"
 }
 
@@ -638,7 +674,7 @@ payloadT_TH1config = {
     "unit_of_meas":"°F",
     "dev_cla":"temperature",
     "frc_upd": True,
-    'exp_aft': 400,
+    'exp_aft': EXPIRE_AFTER,
     "val_tpl": "{{ value_json.temperature }}"
 }
 
@@ -664,7 +700,7 @@ payloadH_TH2config = {
     "unit_of_meas": "%",
     "dev_cla":"humidity",
     "frc_upd": True,
-    'exp_aft': 400,
+    'exp_aft': EXPIRE_AFTER,
     "val_tpl": "{{ value_json.humidity }}"
 }
 
@@ -690,7 +726,7 @@ payloadT_TH2config = {
     "unit_of_meas":"°F",
     "dev_cla":"temperature",
     "frc_upd": True,
-    'exp_aft': 400,
+    'exp_aft': EXPIRE_AFTER,
     "val_tpl": "{{ value_json.temperature }}"
 }
 
@@ -716,7 +752,7 @@ payload_W13config = {
     "unit_of_meas":"°F",
     "dev_cla":"temperature",
     "frc_upd": True,
-    'exp_aft': 400,
+    'exp_aft': EXPIRE_AFTER,
     "val_tpl": "{{ value_json.temperature }}"
 }
 
@@ -742,7 +778,7 @@ payload_W14config = {
     "unit_of_meas":"°F",
     "dev_cla":"temperature",
     "frc_upd": True,
-    'exp_aft': 400,
+    'exp_aft': EXPIRE_AFTER,
     "val_tpl": "{{ value_json.temperature }}"
 }
 
@@ -768,7 +804,7 @@ payload_TC5config = {
     "unit_of_meas":"°F",
     "dev_cla":"temperature",
     "frc_upd": True,
-    'exp_aft': 400,
+    'exp_aft': EXPIRE_AFTER,
     "val_tpl": "{{ value_json.temperature }}"
 }
 
@@ -794,7 +830,7 @@ payload_TC6config = {
     "unit_of_meas":"°F",
     "dev_cla":"temperature",
     "frc_upd": True,
-    'exp_aft': 400,
+    'exp_aft': EXPIRE_AFTER,
     "val_tpl": "{{ value_json.temperature }}"
 }
 
@@ -824,6 +860,7 @@ payload_CTL1config = {
 
 # Log Message to start
 print('Logging {0} sensor measurements every {1} seconds.'.format(D_ID, LOOP))
+print('Home Assistant expires a sensor after {0} seconds.'.format(EXPIRE_AFTER))
 print('Press Ctrl-C to quit.')
 
 # set initial temp/humid values

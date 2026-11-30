@@ -1,4 +1,4 @@
-Use a Raspberry PI connected to one or more temperature sensors to send the results to a MQTT server and execute a binary-sensor to a GPIO pin.
+Use a Raspberry Pi with two thermocouples, two Dallas 1-wire sensors, and two DHT22 sensors to send readings to an MQTT server, and one GPIO pin as a Home Assistant binary sensor.
 
 ![Version](https://img.shields.io/github/v/release/SirGoodenough/ThermoPI-Furnace) [![Community Forum](https://img.shields.io/badge/community-forum-orange.svg?style=for-the-badge)](https://community.home-assistant.io/t/raspi-python-mqtt-sensor-array-for-home-assistant/982594) [![GitHub Repo](https://img.shields.io/badge/GitHub-Repository-gold)](https://github.com/SirGoodenough/ThermoPI-Furnace/)
 
@@ -10,11 +10,11 @@ This was born before ESPHome was a thing, but the number of sensors and controls
 
 I recently adapted this to work with a venv within the newer RasPI operating systems and updated everything to use just the pigpio library eliminating a bunch of unnecessary component loading.
 
-In short there is a couple of thermocouples, Dallas sensors, and DHT22 sensors here along with an MQTT controlled output pin to interface my (oil) fired furnace and a wood pellet stove.
+In short there are two thermocouples, two Dallas sensors, and two DHT22 (AM2302) sensors here, along with an MQTT controlled output pin to interface my (oil) fired furnace and a wood pellet stove. The program always reads all six sensors named in MYsecrets.yaml.
 
 ## ```|USER|``` FILE CHANGES
 
-Here is a complete list of all the files that need to be edited to represent your user name an/or your home folder path for this to work. Most of the changes you will be looking for the key ```|user|``` and replace it with your username.
+Here is a complete list of all the files that need to be edited to represent your user name and/or your home folder path for this to work. Most of the changes you will be looking for the key ```|user|``` and replace it with your username.
 
 + load-service.sh
 + MYsecrets.yaml (copied & edited from MYsecretsSample.yaml)
@@ -30,8 +30,8 @@ Install the program into ~/.ThermoPI/ThermoPI-Furnace/ or any suitable location.
 If you see this error:
 > FileNotFoundError: [Errno 2] No such file or directory: '/home/|user|/.ThermoPI/ThermoPI-Furnace/MYsecrets.yaml'
 
-You will need to rename the file ***MYsecretsSample.yaml*** to ***MYsecrets.yaml***.
-Edit the contents of the new ***MYsecrets.yaml*** to match your MQTT & Home Assistant installation and requirements.
+Copy ***MYsecretsSample.yaml*** to ***MYsecrets.yaml*** (the install steps below do this with `cp`, so the sample file stays put).
+Edit ***MYsecrets.yaml*** to match your MQTT broker, sensor pins, 1-wire folder names, and Home Assistant names.
 
 You will need to supply the full path to the MYsecrets.yaml file in the startThermoPI.sh and verboseThermoPI.sh shell scripts. That path is a commandline input for furnace.py.
 
@@ -43,11 +43,11 @@ Here is a good reference on setting up a program to run from systemd. Use it to 
 
 [How-To Geek on 'Startup With Systemd'](https://www.howtogeek.com/687970/how-to-run-a-linux-program-at-startup-with-systemd/)
 
-To run the program at boot in order to get constant readings, there is the ThermoPIFurnace.service to run this as a service with load-service.sh there to set it up as a service. More detail in [Installation - Section 8](#8.-automating-startup-at-boot) below.
+To run the program at boot in order to get constant readings, there is the thermoPIFurnace.service to run this as a service with load-service.sh there to set it up as a service. More detail in [Installation - Section 9](#9-automating-startup-at-boot) below.
 
 The load-service.sh script will stop and scratch reload the service from the local repository (Once you get all the permissions happy).
 
-The furnRestart.sh is the script to quickly restart the process if needed during troubleshooting. I found it helpful.
+furnRestart.sh starts the service only when `furnace.py` is not already running. It does not restart a copy that is still up. To restart a running copy, use `sudo systemctl restart thermoPIFurnace.service`.
 
 The startThermoPI.sh shell script starts the venv and run the program inside the venv so that all the requirements are there. Use this if running in a venv.
 
@@ -58,14 +58,12 @@ The verboseThermoPI.sh shell script does the same as startThermoPI.sh but enable
 Program requirements (as written):  (Feel free to fork it & update any obsolete Libraries and dropping me a merge request...)
 
 + Python 3.11 or better
-+ [paho-mqtt](https://pypi.org/project/paho-mqtt/) For MQTT broker connection
++ [paho-mqtt](https://pypi.org/project/paho-mqtt/) 1.6.0, for the MQTT broker connection
 + [PyYAML](https://pypi.org/project/PyYAML/) For reading the YAML parameter file
-+ [pigpio](https://abyz.me.uk/rpi/pigpio/index.html) For reading the Thermocouples (MAX6675)
++ [pigpio](https://abyz.me.uk/rpi/pigpio/index.html) For the DHT22 sensors, the MAX6675 thermocouples on SPI, and the pellet-feed GPIO. The pigpio daemon has to be running (`Remote GPIO` in raspi-config).
++ The Dallas sensors are read from the Raspberry Pi 1-wire files, not from a pip package. Background: [DS18B20 on the Raspberry Pi](https://randomnerdtutorials.com/raspberry-pi-ds18b20-python/). The MAX6675 decode in furnace.py follows the chip's public-domain example, not a separate max6675 install.
 
-+ [max6675](https://github.com/tdack/MAX6675) Thermocouple demux code
-+ [DS18B20](https://randomnerdtutorials.com/raspberry-pi-ds18b20-python/) pigpio interface.
-
-**If you have any questions, comments or additions be sure to add an issue and bring them up on my Discord Server:**
+**If you have any questions, comments or additions, add an issue or bring them up on the [Discord server](https://discord.gg/Uhmhu3B).**
 
 ## Installation
 
@@ -74,8 +72,8 @@ Program requirements (as written):  (Feel free to fork it & update any obsolete 
 Suggested image for your PI is the latest 64bit lite. You can use the regular load if you are using the PI for other things, but none of the gui functions are needed.  The Raspi imager software also lets you set up name, password, timezone, and start the ssh server on image load, so do those things.  After it boots log in and update-upgrade it to get all the packages up to date.  Reboot...
 
 *   **SSH:** You'll need SSH access to the Pi to perform the setup.
-Use raspi-config to set up localization. In the 'Interface Options' enable 'Remote GPIO' and I2C. You may want to add other things.
-*   **Python3:** A version of Python3 3.11 or newer is required.
+Use raspi-config to set up localization. In the 'Interface Options' enable `Remote GPIO` (this starts the pigpio daemon) and `SPI` (the MAX6675 thermocouples). This program does not use I2C. You may want to add other things.
+*   **Python3:** A version of Python 3.11 or newer is required. The `python3` you use to create the venv below has to be that version.
 *   **Raspberry Pi:** You’ll need a Raspberry Pi running a recent OS (Raspberry Pi OS is recommended).
 
 These instructions assume you’re running the ThermoPI-Furnace on a Raspberry Pi and need it to start automatically when the Pi boots. We will be using a venv so it works with the more recent OS versions.
@@ -89,7 +87,7 @@ These instructions assume you’re running the ThermoPI-Furnace on a Raspberry P
 
     ```bash
     sudo apt-get update
-    sudo apt-get install python3.11-venv git
+    sudo apt-get install python3-venv git
      [sudo] password for |user| ....
     python3 -m venv /home/|user|/.ThermoPI
     ```
@@ -113,7 +111,6 @@ python3 -m pip install --upgrade pip setuptools wheel
     * NOTE: paho-mqtt is pinned at 1.6.0 because of a config issue I couldn't figure out.
 
 ```bash
-pip3 uninstall paho-mqtt
 pip3 install PyYAML pigpio paho-mqtt==1.6.0
 ```
 
@@ -155,9 +152,9 @@ You should see something like this with different numbers:
 
 ```
 
-The actual serial number(s) to remember are the '28-xxxxxxxxxxxx'.
+The value to put in MYsecrets.yaml `ADDR_W13` / `ADDR_W14` is the whole folder name, including the `28-`. The sample file uses `28-60d70d1864ff` and `28-3c01f0965030` as placeholders. A value without the `28-` does not match the folder. The program then errors on that read and systemd restarts it, so the other sensors stop as well until the name is fixed.
 
-### 5. Get the software:  * NOTE: Do this while logged into the venv
+### 6. Get the software:  * NOTE: Do this while logged into the venv
 
 Change |user| to your user name.
 
@@ -167,7 +164,7 @@ git clone https://github.com/SirGoodenough/ThermoPI-Furnace.git
 cd ThermoPI-Furnace
 ```
 
-### 6. Generate your version of the MYsecrets.yaml  * NOTE: Do this while logged into the venv
+### 7. Generate your version of the MYsecrets.yaml  * NOTE: Do this while logged into the venv
 
 Based on the MYsecretsSample.yaml as a starting point, make your own.  You will need to have figured out your 1-wire sensor serial numbers, where they are located, and know your MQTT login information to complete this section.
 
@@ -176,18 +173,36 @@ cp MYsecretsSample.yaml MYsecrets.yaml
 nano MYsecrets.yaml
 ```
 
-### 7. Test that everything works  * NOTE: Do this while logged into the venv.
+### 8. Test that everything works  * NOTE: Do this while logged into the venv.
 
-Be sure to change |user| to your user name.
-Troubleshoot as needed.  'MQTT Update result 0' means that part of the loop went well.  After you get it to loop thru a couple of times, use 'ctrl-c' to stop it and continue to next step.
+Be sure to change |user| to your user name. `startThermoPI.sh` is a bash script. Run it with bash, not with python.
 
-```bash
-/usr/bin/python3 /home/|user|/.ThermoPI/ThermoPI-Furnace/startThermoPI.sh
+With `LOOP: 50`, one sensor is read every 50 seconds and a full pass of all six takes about 5 minutes. Let it run through at least one pass, then use `Ctrl-C` to stop it.
+
+A normal start does not print `MQTT Update result`. You should see lines like these:
+
+```text
+Logging <device> sensor measurements every 50 seconds.
+Home Assistant expires a sensor after 660 seconds.
+Connecting to MQTT on <broker> 1883
+MQTT connected, session present=0
+MQTT subscribing to homeassistant/binary_sensor/<MAC6>_pel_stove_disable/state qos 2, mid 1
+==> GPIO <pin> set to 0
 ```
 
-### 8. Automating Startup at Boot  * NOTE: Do this while logged into the venv
+`MQTT Update result 0` is printed only by `verboseThermoPI.sh`. A `0` there means the broker accepted that publish.
 
-Long term use of this software will make too many writes to the SD card, filling it up and wearing out the card. Therefore ```> /dev/null 2>&1``` has been added to the ```thermoPIFurnace.service``` file to reduce writes to the SD card. For Troubleshooting you *MAY* want to turn this off temporarily. Just remove those characters from this file and all will be logged. Be sure to turn this on or off as you desire before running this section, or if you change that file re-run this section.
+```bash
+bash /home/|user|/.ThermoPI/ThermoPI-Furnace/startThermoPI.sh
+```
+
+### 9. Automating Startup at Boot  * NOTE: Do this while logged into the venv
+
+Program output goes to the systemd journal. `ExecStart` is not run by a shell, so adding `> /dev/null 2>&1` on that line does not turn logging off. It is passed to the script as extra words. Read the log with:
+
+```bash
+journalctl -u thermoPIFurnace.service -f
+```
 
 These 4 lines containing '|user|' in the file ```thermoPIFurnace.service```
 * User=|user|
@@ -199,8 +214,9 @@ Also all directories leading to the executable file need to have the permissions
 
 The shell script ```load-service.sh``` should be run every time after you edit ```thermoPIFurnace.service``` to install the changes, unless you want to push the changes manually to systemctl.
 
-You should see similar to this as it runs:
-```bash
+You should see similar to this as it runs. The unit name is `thermoPIFurnace.service`, with that capitalization. The main process is `startThermoPI.sh`, and its child is `python furnace.py`. There is no separate GPIO helper process.
+
+```text
 Should be run as sudo...
 
 Stopping ThermoPI-Furnace
@@ -212,27 +228,17 @@ Start the new service
 Check that the new service is running
 ● thermoPIFurnace.service - ThermoPI-Furnace Status Reader
      Loaded: loaded (/lib/systemd/system/thermoPIFurnace.service; enabled; preset: enabled)
-     Active: active (running) since Mon 2026-01-19 21:54:47 CST; 7s ago
-   Main PID: 6269 (startThermoPI.s)
-      Tasks: 8 (limit: 760)
-        CPU: 1.070s
-     CGroup: /system.slice/thermoPIFurnace.service
-             ├─6269 /bin/bash /home/|user|/.ThermoPI/ThermoPI-Furnace/startThermoPI.sh ">" /dev/null "2>&1"
-             ├─6273 python furnace.py
-             ├─6274 /home/|user|/.ThermoPI/lib/python3.11/site-packages/adafruit_blinka/microcontroller/bcm283x/pulseio/libgpiod>
-             └─6276 /home/|user|/.ThermoPI/lib/python3.11/site-packages/adafruit_blinka/microcontroller/bcm283x/pulseio/libgpiod>
-
-Jan 19 21:54:47 thermopifurn systemd[1]: Started thermoPIFurnace.service - ThermoPI-Furnace Status Reader.
-Jan 19 21:54:47 thermopifurn startThermoPI.sh[6270]: /usr/bin/python
-Jan 19 21:54:47 thermopifurn startThermoPI.sh[6269]: /home/|user|/.ThermoPI/ThermoPI-Furnace
-Jan 19 21:54:47 thermopifurn startThermoPI.sh[6271]: /home/|user|/.ThermoPI/bin/python
+     Active: active (running)
+   CGroup: /system.slice/thermoPIFurnace.service
+           ├─ /bin/bash /home/|user|/.ThermoPI/ThermoPI-Furnace/startThermoPI.sh
+           └─ python furnace.py
 ```
 
 ## Verify Installation  * NOTE: Do this while logged into the venv
 
 *   Reboot the Raspberry Pi (`sudo reboot`).
-*   After the reboot, check if the ThermoPI-Furnace script is running using: `sudo systemctl status thermopifurnace.service`.
-*   Assuming proper function at this point I suggest making sure the logging is off as per the instructions in Installation-section 8 above.
+*   After the reboot, check that the service is running: `sudo systemctl status thermoPIFurnace.service`.
+*   Follow the log with `journalctl -u thermoPIFurnace.service -f`. The same startup lines from the test step should show up there.
 
 ## Home Assistant
 
@@ -245,7 +251,11 @@ HA link to download blueprint: [![Open your Home Assistant instance and show the
 
 Direct link to  download Blueprint: ```https://github.com/SirGoodenough/HA_Blueprints/blob/master/Scripts/pellet_disable.yaml```
 
-If you want to talk to the GPIO pin without a blueprint, see this code:
+If you want to talk to the GPIO pin without a blueprint, publish to the same state topic the program subscribes to.
+
+Payload `1` disables the pellet feed. Payload `0` leaves the feed under the stove's own control. In the sample secrets the Home Assistant entity is named "Pellet Stove Disable", so on means the feed is held off.
+
+Replace `DEVICEID` with the last 6 hex digits of the Pi MAC, in uppercase. That is the first piece of the `Logging ...` startup line, before the device name. `pel_stove_disable` is `CTL1_ID` in MYsecrets.yaml. Change it in the topic if you renamed that id.
 
 ```yaml
 #####################################################
@@ -253,23 +263,23 @@ If you want to talk to the GPIO pin without a blueprint, see this code:
 #####################################################
 # Scripts:
 
-pellet_feed_off:
-  alias: disable Pellet Feed
+pellet_feed_disable:
+  alias: Disable Pellet Feed
   sequence:
-    - alias: Make sure fan is off
+    - alias: Hold the pellet feed off
       action: mqtt.publish
       data:
-        topic: 'homeassistant/binary_sensor/107935_pel_stove_disable/state'
-        payload: 0
-
-pellet_feed_on:
-  alias: enable Pellet Feed
-  sequence:
-    - alias: Make sure fan is on
-      action: mqtt.publish
-      data:
-        topic: 'homeassistant/binary_sensor/107935_pel_stove_disable/state'
+        topic: 'homeassistant/binary_sensor/DEVICEID_pel_stove_disable/state'
         payload: 1
+
+pellet_feed_allow:
+  alias: Allow Pellet Feed
+  sequence:
+    - alias: Return the pellet feed to stove control
+      action: mqtt.publish
+      data:
+        topic: 'homeassistant/binary_sensor/DEVICEID_pel_stove_disable/state'
+        payload: 0
 
 pellet_disable_script:
   alias: Enable or Disable the Pellet Stove pellet feed
@@ -285,108 +295,324 @@ pellet_disable_script:
       selector:
         boolean:
   sequence:
-    - alias: et the state
+    - alias: Set the state
       action: mqtt.publish
       data:
-        topic: 'homeassistant/binary_sensor/107935_pel_stove_disable/state'
+        topic: 'homeassistant/binary_sensor/DEVICEID_pel_stove_disable/state'
         payload: >
           {{ iif(control, 1, 0, 0)}}
 # Automation:
 
-- id: '54069466-8ec0-4432-a003-a725ccf4afcd'
+- id: 3b0e3b88-678d-4bfc-95bb-42ca806987a1
+  alias: Pellet Stove Limiter
+  description: Stop feeding pellets when the stove is above 500 F
+  triggers:
+    - trigger: numeric_state
+      entity_id:
+        - sensor.furnace_pellet_firebox_temperature
+      above: 500
+      id: Hot
+    - trigger: numeric_state
+      entity_id:
+        - sensor.furnace_pellet_firebox_temperature
+      for:
+        minutes: 5
+      below: 480
+      id: Cold
+    - trigger: homeassistant
+      event: start
+      id: HA Start
+    - trigger: homeassistant
+      event: shutdown
+      id: HA Stop
+  conditions: []
+  actions:
+    - action: timer.cancel
+      metadata: {}
+      target:
+        entity_id:
+          - timer.fire05
+          - timer.fire10
+          - timer.fire30
+          - timer.fire45
+          - timer.fire15
+          - timer.fire60
+          - timer.fire360
+      data: {}
+    - delay:
+        hours: 0
+        minutes: 0
+        seconds: 5
+        milliseconds: 0
+    - choose:
+        - conditions:
+            - condition: trigger
+              id:
+                - Hot
+          sequence:
+            - alias: It is Hot so stop feeding fuel
+              action: script.pellet_feed_enable
+              data:
+                control: true
+        - conditions:
+            - condition: trigger
+              id:
+                - Cold
+          sequence:
+            - alias: It is cold so back to normal
+              action: script.pellet_feed_enable
+              data:
+                control: false
+      default:
+        - alias: Stop interfering if you do not know the state
+          action: script.pellet_feed_enable
+          data:
+            control: false
+  mode: single
+- id: b202be53-70b2-40c5-b0b8-ef00b5f51a5a
   alias: Fire Break
   description: Shut off the pellets if the timer is going.
   triggers:
-  - trigger: state
-    entity_id:
-    - timer.fire15
-    from:
-    - idle
-    to:
-    - active
-    id: Stall
-  - trigger: state
-    entity_id:
-    - timer.fire30
-    from:
-    - idle
-    to:
-    - active
-    id: Stall
-  - trigger: state
-    entity_id:
-    - timer.fire45
-    from:
-    - idle
-    to:
-    - active
-    id: Stall
-  - trigger: state
-    entity_id:
-    - timer.fire60
-    from:
-    - idle
-    to:
-    - active
-    id: Stall
-  - trigger: state
-    entity_id:
-    - timer.fire15
-    from:
-    - active
-    to:
-    - idle
-    id: Run
-  - trigger: state
-    entity_id:
-    - timer.fire30
-    from:
-    - active
-    to:
-    - idle
-    id: Run
-  - trigger: state
-    entity_id:
-    - timer.fire45
-    from:
-    - active
-    to:
-    - idle
-    id: Run
-  - trigger: state
-    entity_id:
-    - timer.fire60
-    from:
-    - active
-    to:
-    - idle
-    id: Run
+    - trigger: state
+      entity_id:
+        - timer.fire05
+      from:
+        - idle
+      to:
+        - active
+      id: Stall
+    - trigger: state
+      entity_id:
+        - timer.fire10
+      from:
+        - idle
+      to:
+        - active
+      id: Stall
+    - trigger: state
+      entity_id:
+        - timer.fire15
+      from:
+        - idle
+      to:
+        - active
+      id: Stall
+    - trigger: state
+      entity_id:
+        - timer.fire30
+      from:
+        - idle
+      to:
+        - active
+      id: Stall
+    - trigger: state
+      entity_id:
+        - timer.fire45
+      from:
+        - idle
+      to:
+        - active
+      id: Stall
+    - trigger: state
+      entity_id:
+        - timer.fire60
+      from:
+        - idle
+      to:
+        - active
+      id: Stall
+    - trigger: state
+      entity_id:
+        - timer.fire360
+      from:
+        - idle
+      to:
+        - active
+      id: Stall
+    - trigger: state
+      entity_id:
+        - timer.fire05
+      from:
+        - active
+      to:
+        - idle
+      id: Run
+    - trigger: state
+      entity_id:
+        - timer.fire10
+      from:
+        - active
+      to:
+        - idle
+      id: Run
+    - trigger: state
+      entity_id:
+        - timer.fire15
+      from:
+        - active
+      to:
+        - idle
+      id: Run
+    - trigger: state
+      entity_id:
+        - timer.fire30
+      from:
+        - active
+      to:
+        - idle
+      id: Run
+    - trigger: state
+      entity_id:
+        - timer.fire45
+      from:
+        - active
+      to:
+        - idle
+      id: Run
+    - trigger: state
+      entity_id:
+        - timer.fire60
+      from:
+        - active
+      to:
+        - idle
+      id: Run
+    - trigger: state
+      entity_id:
+        - timer.fire360
+      from:
+        - active
+      to:
+        - idle
+      id: Run
   conditions: []
   actions:
-  - choose:
-    - conditions:
-      - condition: trigger
-        id:
-        - Stall
-      sequence:
-      - action: script.pellet_feed_enable
-        metadata: {}
-        data:
-          control: true
-    - conditions:
-      - condition: trigger
-        id:
-        - Run
-      sequence:
-      - action: script.pellet_feed_enable
-        metadata: {}
-        data:
-          control: false
-    default:
-    - action: script.pellet_feed_enable
+    - choose:
+        - conditions:
+            - condition: trigger
+              id:
+                - Stall
+          sequence:
+            - action: script.pellet_feed_enable
+              metadata: {}
+              data:
+                control: true
+        - conditions:
+            - condition: trigger
+              id:
+                - Run
+          sequence:
+            - action: script.pellet_feed_enable
+              metadata: {}
+              data:
+                control: false
+      default:
+        - action: script.pellet_feed_enable
+          metadata: {}
+          data:
+            control: false
+  mode: single
+- id: de25db6b-99f5-42fb-973f-58db64ab14c1
+  alias: Pellet Hourly Throttle
+  description: Cuts the pellet feed on a schedule to prevent pellet build-up
+  triggers:
+    - trigger: time_pattern
+      minutes: /12
+      seconds: /12
+      id: TOTH
+      alias: TOTH
+    - trigger: time_pattern
+      minutes: /52
+      seconds: /52
+      id: GOTH
+      alias: GOTH
+    - trigger: time_pattern
+      minutes: /32
+      seconds: /32
+      alias: BOTH
+      id: BOTH
+  conditions:
+    - condition: numeric_state
+      entity_id: sensor.furnace_pellet_firebox_temperature
+      below: 480
+      above: 255
+    - condition: time
+      after: 04:30:18
+      before: "22:02:53"
+    - condition: state
+      entity_id: binary_sensor.thermopi_furnace_pellet_stove_disable_2
+      state:
+        - "off"
+    - condition: or
+      conditions:
+        - condition: and
+          conditions:
+            - condition: trigger
+              id:
+                - BOTH
+            - condition: numeric_state
+              entity_id: sensor.gw2000b_v2_2_4_outdoor_temperature
+              above: 20
+        - condition: and
+          conditions:
+            - condition: trigger
+              id:
+                - GOTH
+            - condition: numeric_state
+              entity_id: sensor.gw2000b_v2_2_4_outdoor_temperature
+              above: 40
+        - condition: trigger
+          id:
+            - TOTH
+  actions:
+    - action: timer.cancel
       metadata: {}
-      data:
-        control: false
+      target:
+        entity_id:
+          - timer.fire05
+          - timer.fire10
+          - timer.fire15
+          - timer.fire30
+          - timer.fire45
+          - timer.fire60
+      data: {}
+    - choose:
+        - conditions:
+            - condition: trigger
+              id:
+                - BOTH
+          sequence:
+            - &fire_timer_choice
+              choose:
+                - conditions:
+                    - condition: template
+                      value_template: >-
+                        {{ (state_attr('climate.living_room_2', 'current_temperature') | float(0))
+                          >= ((state_attr('climate.living_room_2', 'temperature') | float(0)) + 4) }}
+                  sequence:
+                    - action: timer.start
+                      metadata: {}
+                      target:
+                        entity_id: timer.fire10
+                      data: {}
+              default:
+                - action: timer.start
+                  metadata: {}
+                  target:
+                    entity_id: timer.fire05
+                  data: {}
+        - conditions:
+            - condition: trigger
+              id:
+                - GOTH
+          sequence:
+            - *fire_timer_choice
+        - conditions:
+            - condition: trigger
+              id:
+                - TOTH
+          sequence:
+            - *fire_timer_choice
   mode: single
 ```
 
@@ -400,7 +626,7 @@ This is roughly the circuit used with this program:
 
 + [Discord WhatAreWeFixingToday](https://discord.gg/Uhmhu3B)
 + [What are we Fixing Today Homepage](https://www.WhatAreWeFixing.Today/)
-+ [YouYube Channel Link](https://bit.ly/WhatAreWeFixingTodaysYT)
++ [YouTube Channel Link](https://bit.ly/WhatAreWeFixingTodaysYT)
 + [What are we Fixing Today Facebook page](https://bit.ly/WhatAreWeFixingTodayFB)
 + [What are we Fixing Today Twitter](https://bit.ly/WhatAreWeFixingTodayTW)
 
