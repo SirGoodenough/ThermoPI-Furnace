@@ -1,4 +1,4 @@
-Use a Raspberry Pi with two thermocouples, two Dallas 1-wire sensors, and two DHT22 sensors to send readings to an MQTT server, and one GPIO pin as a Home Assistant binary sensor.
+Use a Raspberry Pi with two thermocouples, two Dallas 1-wire sensors, and two DHT22 sensors to send readings to an MQTT server, and two GPIO pins as Home Assistant binary sensors.
 
 ![Version](https://img.shields.io/github/v/release/SirGoodenough/ThermoPI-Furnace) [![Community Forum](https://img.shields.io/badge/community-forum-orange.svg?style=for-the-badge)](https://community.home-assistant.io/t/raspi-python-mqtt-sensor-array-for-home-assistant/982594) [![GitHub Repo](https://img.shields.io/badge/GitHub-Repository-gold)](https://github.com/SirGoodenough/ThermoPI-Furnace/)
 
@@ -253,7 +253,26 @@ Direct link to  download Blueprint: ```https://github.com/SirGoodenough/HA_Bluep
 
 If you want to talk to the GPIO pin without a blueprint, publish to the same state topic the program subscribes to.
 
-Payload `1` disables the pellet feed. Payload `0` leaves the feed under the stove's own control. In the sample secrets the Home Assistant entity is named "Pellet Stove Disable", so on means the feed is held off.
+The pellet relay is source 1, on `PIN_CTL1` (sample GPIO 24, header pin 18). The other heat source is source 2, on `PIN_CTL2` (sample GPIO 25, header pin 22). Each has its own state topic. `on` means this Pi is holding that heat source off.
+
+| Payload | Effect |
+| --- | --- |
+| `source1_release` | Pellet feed returns to the stove. GPIO 24 goes to 0. |
+| `source1_control` | Pellet feed is held off. GPIO 24 goes to 1. |
+| `source1_release_force` | Same pin action as release, and the program publishes `source1_release` so Home Assistant shows off. |
+| `source2_release` | The other heat source returns to its own control. GPIO 25 goes to 0. |
+| `source2_control` | The other heat source is held off. GPIO 25 goes to 1. |
+| `source2_release_force` | Same pin action as release, and the program publishes `source2_release`. |
+
+The old payloads `0`, `1`, and `10` are no longer accepted. The word names the relay, so it does not matter which of the two state topics receives it.
+
+The words `restart` and `reboot` are also accepted on either topic. Publish them with retain off. `restart` stops the script, and systemd starts it again about 10 seconds later. `reboot` stops the script and runs `sudo reboot`. Both release the two relays on the way out and again at startup. A retained `reboot` or `restart` is ignored so a saved message cannot reboot the Pi on every connect.
+
+Reboot needs a passwordless sudo rule for the account in `thermoPIFurnace.service`. Replace `youruser` with that account:
+
+```text
+youruser ALL=(root) NOPASSWD: /usr/sbin/reboot, /sbin/reboot
+```
 
 Replace `DEVICEID` with the last 6 hex digits of the Pi MAC, in uppercase. That is the first piece of the `Logging ...` startup line, before the device name. `pel_stove_disable` is `CTL1_ID` in MYsecrets.yaml. Change it in the topic if you renamed that id.
 
@@ -270,7 +289,7 @@ pellet_feed_disable:
       action: mqtt.publish
       data:
         topic: 'homeassistant/binary_sensor/DEVICEID_pel_stove_disable/state'
-        payload: 1
+        payload: source1_control
 
 pellet_feed_allow:
   alias: Allow Pellet Feed
@@ -279,7 +298,7 @@ pellet_feed_allow:
       action: mqtt.publish
       data:
         topic: 'homeassistant/binary_sensor/DEVICEID_pel_stove_disable/state'
-        payload: 0
+        payload: source1_release
 
 pellet_disable_script:
   alias: Enable or Disable the Pellet Stove pellet feed
@@ -300,7 +319,7 @@ pellet_disable_script:
       data:
         topic: 'homeassistant/binary_sensor/DEVICEID_pel_stove_disable/state'
         payload: >
-          {{ iif(control, 1, 0, 0)}}
+          {{ iif(control, 'source1_control', 'source1_release', 'source1_release')}}
 # Automation:
 
 - id: 3b0e3b88-678d-4bfc-95bb-42ca806987a1
@@ -621,6 +640,10 @@ pellet_disable_script:
 This is roughly the circuit used with this program:
 
 ![Sample Circuit matching this software](ThermoPI-Furnace.png)
+
+## Credits
+
+ThermoPI-Furnace is by SirGoodenough. Grok helped with the MQTT reconnect, sensor-loop, and heat-source control changes.
 
 ## Contact Links
 
