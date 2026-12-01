@@ -57,16 +57,17 @@ except Exception as _e:
 # Initialize pigpio library
 def pgioInit():
     global pi
-    global PIN_CTL1
-    global disablePelletFeed
 
     pi = pigpio.pi()
     if not pi.connected:
         exit(0)
-    # Set up the GPIO pin for controlling the pellet feed relay
-    pi.set_mode(PIN_CTL1, pigpio.OUTPUT)  # Set to output mode
-    pi.set_pull_up_down(PIN_CTL1, pigpio.PUD_DOWN)  # Set the pull down resistor
-    disablePelletFeed(10) # Ensure pellet feed is ON at start
+    # Both heat-source relays are normally closed. Pull down and start released
+    # so each appliance keeps its own control if this program is not running.
+    for _pin in (PIN_CTL1, PIN_CTL2):
+        pi.set_mode(_pin, pigpio.OUTPUT)
+        pi.set_pull_up_down(_pin, pigpio.PUD_DOWN)
+    setHeatSource(0, 'release_force')
+    setHeatSource(1, 'release_force')
 
 # Reading one wire file
 def read_temp_raw(_device_file):
@@ -164,8 +165,8 @@ def tempHumid():
 
     except Exception as _e:
         # All 5 tries failed. Restart pigpio and skip this reading.
-        # pgioInit() also runs disablePelletFeed(10), so a failed DHT
-        # still clears a pellet-feed disable from Home Assistant.
+        # pgioInit() releases both heat-source relays, so a failed DHT
+        # still clears a hold-off from Home Assistant.
         print('DHT reading error: ' + str(_e))
         _status_name = _status
         if isinstance(_status, int) and 0 <= _status < len(_wStatus):
@@ -264,44 +265,49 @@ def thermocouple():
         # Done
         temp = _tF
 
-# subroutine to set the pellet feed on-off
-def disablePelletFeed(_state):
+# Drive one heat-source relay.
+# _source 0 is the pellet stove (PIN_CTL1). _source 1 is the other heat (PIN_CTL2).
+# _action is 'release', 'control', or 'release_force'.
+#   release       GPIO 0. The appliance keeps its own control. NC relay is closed.
+#   control       GPIO 1. This Pi holds that heat source off.
+#   release_force GPIO 0 and publishes the release word so Home Assistant shows off.
+# MQTT is not a safety cutoff. Keep a separate hardware limit for each source.
+def setHeatSource(_source, _action):
     global pi
     global client
-    global state_topic
-    global PIN_CTL1
 
-    # PIN_CTL1 drives an NC relay.
-    #   0 leaves the pellet feed under the stove's own control.
-    #   1 disables the pellet feed.
-    #   10 writes 0 and publishes the HA toggle OFF.
-    # MQTT is not a safety cutoff. Keep a separate hardware limit that
-    # can stop the feed if the Pi or the broker fails.
+    _pins = (PIN_CTL1, PIN_CTL2)
+    _topics = (CTL1_STATE, CTL2_STATE)
+    _names = ('source1', 'source2')
+    if _source not in (0, 1) or _action not in ('release', 'control', 'release_force'):
+        print('==> ignored heat command source={0} action={1}'.format(_source, _action))
+        return
 
-    if _state == 1:
-        _level = 1  # Turn OFF the pellet feed
-    else:
-        _level = 0  # Feed allowed, including the startup/shutdown state 10
-
-    _write_rc = pi.write(PIN_CTL1, _level)
-    _read = pi.read(PIN_CTL1)
+    _pin = _pins[_source]
+    _name = _names[_source]
+    _level = 1 if _action == 'control' else 0
+    _write_rc = pi.write(_pin, _level)
+    _read = pi.read(_pin)
     if _write_rc != 0 or _read != _level:
-        print('==> GPIO {0} write failed: requested {1}, rc={2}, read={3}'.format(
-            PIN_CTL1, _level, _write_rc, _read))
+        print('==> GPIO {0} {1} write failed: requested {2}, rc={3}, read={4}'.format(
+            _pin, _name, _level, _write_rc, _read))
     else:
-        print('==> GPIO {0} set to {1}'.format(PIN_CTL1, _read))
+        print('==> GPIO {0} {1} set to {2} ({3})'.format(_pin, _name, _read, _action))
 
-    if _state == 10:
-        # Publish after the pin write so HA reports the level just written.
-        (_pub_rc, _mid) = client.publish(state_topic[0], 0, 1, False)
-        if _pub_rc == mqtt.MQTT_ERR_SUCCESS:
-            print('==> HA pellet feed disable state set to OFF')
-        elif _pub_rc == mqtt.MQTT_ERR_NO_CONN:
-            # QoS 1 keeps this message queued; paho sends it after connect.
-            print('==> HA pellet feed disable state queued until MQTT connects')
-        else:
-            print('==> HA pellet feed disable publish failed, result {0}: {1}'.format(
-                _pub_rc, mqtt.error_string(_pub_rc)))
+    if _action != 'release_force':
+        return
+
+    # Publish after the pin write so HA reports the level just written.
+    _word = _name + '_release'
+    (_pub_rc, _mid) = client.publish(_topics[_source], _word, 1, False)
+    if _pub_rc == mqtt.MQTT_ERR_SUCCESS:
+        print('==> HA {0} state set to {1}'.format(_name, _word))
+    elif _pub_rc == mqtt.MQTT_ERR_NO_CONN:
+        # QoS 1 keeps this message queued; paho sends it after connect.
+        print('==> HA {0} state {1} queued until MQTT connects'.format(_name, _word))
+    else:
+        print('==> HA {0} publish failed, result {1}: {2}'.format(
+            _name, _pub_rc, mqtt.error_string(_pub_rc)))
 
 # Subroutine to send results to MQTT
 def mqttSend():
@@ -343,7 +349,8 @@ def mqttSend():
         #  disconnect and re-connect...
         print('MQTT error, trying re-connect: ' + str(_e))
         client.loop_stop()
-        client.unsubscribe(state_topic[0])
+        client.unsubscribe(CTL1_STATE)
+        client.unsubscribe(CTL2_STATE)
         time.sleep(2)
         client.publish(LWT, 'Offline', 1, True)
         client.disconnect()
@@ -368,12 +375,13 @@ def on_connect(_client, _userdata, _flags, _rc):
         _session = _flags.get('session present', 0)
     print('MQTT connected, session present={0}'.format(_session))
 
-    (_sub_rc, _mid) = _client.subscribe(state_topic[0], 2)
-    if _sub_rc != mqtt.MQTT_ERR_SUCCESS:
-        print('MQTT subscribe failed for {0}, result {1}: {2}'.format(
-            state_topic[0], _sub_rc, mqtt.error_string(_sub_rc)))
-    else:
-        print('MQTT subscribing to {0} qos 2, mid {1}'.format(state_topic[0], _mid))
+    for _topic in (CTL1_STATE, CTL2_STATE):
+        (_sub_rc, _mid) = _client.subscribe(_topic, 2)
+        if _sub_rc != mqtt.MQTT_ERR_SUCCESS:
+            print('MQTT subscribe failed for {0}, result {1}: {2}'.format(
+                _topic, _sub_rc, mqtt.error_string(_sub_rc)))
+        else:
+            print('MQTT subscribing to {0} qos 2, mid {1}'.format(_topic, _mid))
 
 def on_subscribe(_client, _userdata, _mid, _granted_qos):
     _rejected = [q for q in _granted_qos if q not in (0, 1, 2)]
@@ -410,6 +418,7 @@ def mqttConnect():
     global CONFIG_TC5
     global CONFIG_TC6
     global CONFIG_CTL1
+    global CONFIG_CTL2
     global payloadH_TH1config
     global payloadT_TH1config
     global payloadH_TH2config
@@ -419,6 +428,7 @@ def mqttConnect():
     global payload_TC5config
     global payload_TC6config
     global payload_CTL1config
+    global payload_CTL2config
 
     print('Connecting to MQTT on {0} {1}'.format(HOST,PORT))
     client.disable_logger()  # Saves wear on SD card Memory.  Remove as needed for troubleshooting
@@ -440,13 +450,24 @@ def mqttConnect():
     client.publish(CONFIG_TC6, json.dumps(payload_TC6config), 1, True)
 
     client.publish(CONFIG_CTL1, json.dumps(payload_CTL1config), 1, False)
-    # Pellet-command subscribe runs in on_connect, including after a reconnect.
+    client.publish(CONFIG_CTL2, json.dumps(payload_CTL2config), 1, False)
+    # Heat-source subscribe runs in on_connect, including after a reconnect.
 
-# Turn an MQTT payload into a feed number or a script command.
-# 'restart' and 'reboot' are words. Everything else must be an integer.
-# A retained restart or reboot is ignored so a saved message cannot
-# reboot the Pi again every time the script connects.
-def readPelletCommand(_payload, _retain):
+# Words accepted on either heat-source state topic.
+# source1 is the pellet relay. source2 is the other heat source.
+# restart and reboot stop the program. A retained copy of those two is
+# ignored so a saved message cannot reboot the Pi on every connect.
+# Old numeric payloads 0, 1, and 10 are no longer commands.
+_HEAT_COMMANDS = {
+    'source1_release': (0, 'release'),
+    'source1_control': (0, 'control'),
+    'source1_release_force': (0, 'release_force'),
+    'source2_release': (1, 'release'),
+    'source2_control': (1, 'control'),
+    'source2_release_force': (1, 'release_force'),
+}
+
+def readControlCommand(_payload, _retain):
     try:
         _text = _payload.decode('utf-8').strip().lower()
     except Exception:
@@ -454,11 +475,10 @@ def readPelletCommand(_payload, _retain):
     if _text in ('restart', 'reboot'):
         if _retain:
             return ('retained', _text)
-        return ('control', _text)
-    try:
-        return ('feed', int(_text))
-    except Exception:
-        return ('bad', _text)
+        return ('process', _text)
+    if _text in _HEAT_COMMANDS:
+        return ('relay', _HEAT_COMMANDS[_text])
+    return ('bad', _text)
 
 # MQTT message callback & Write GPIO to disable/enable pellet feed
 #  Thanks to help from http://www.steves-internet-guide.com/into-mqtt-python-client/
@@ -470,23 +490,23 @@ def on_message(_client, _userdata, _message):
     print('==> pellet command received: topic={0} payload={1} qos={2} retain={3}'.format(
         _message.topic, _payload, _message.qos, _message.retain))
 
-    _kind, _value = readPelletCommand(_payload, _message.retain)
+    _kind, _value = readControlCommand(_payload, _message.retain)
     if _kind == 'retained':
         print('==> ignoring retained {0} command so it cannot repeat on connect'.format(_value))
         return
-    if _kind == 'control':
+    if _kind == 'process':
         if control_action:
             print('==> {0} already pending, ignoring {1}'.format(control_action, _value))
             return
         control_action = _value
         print('==> {0} requested. Waiting for the sensor loop to stop.'.format(_value))
         return
-    if _kind != 'feed':
-        # Leave the GPIO unchanged when the payload is not 0, 1, 10, restart, or reboot.
-        print('==> Subscriber error: payload is not a feed number or restart/reboot')
+    if _kind != 'relay':
+        # Leave both relays unchanged when the word is not a known command.
+        print('==> Subscriber error: payload is not a heat-source command, restart, or reboot')
         return
 
-    disablePelletFeed(_value)
+    setHeatSource(_value[0], _value[1])
 
 # Stop MQTT and pigpio the same way Ctrl-C does.
 # _reboot True also asks the Pi to reboot. The service account needs
@@ -495,12 +515,14 @@ def on_message(_client, _userdata, _message):
 # when a requested reboot is rejected.
 def leaveProgram(_reboot):
     print('Closing MQTT.')
-    disablePelletFeed(10)  # Startup and shutdown both allow the pellet feed
+    setHeatSource(0, 'release_force')  # Startup and shutdown release both heat sources
+    setHeatSource(1, 'release_force')
     time.sleep(.5)
     try:
         client.publish(LWT, 'Offline', 1, True)
         time.sleep(1)
-        client.unsubscribe(state_topic[0])
+        client.unsubscribe(CTL1_STATE)
+        client.unsubscribe(CTL2_STATE)
         client.loop_stop()
         client.disconnect()
     except Exception as _e:
@@ -676,12 +698,22 @@ CTL1_ID = DEVICE_ID + '_' +  MYs["ON_OFF"]["CTL1_ID"]
 PIN_CTL1 = int(MYs["ON_OFF"]["PIN_CTL1"])
 CONFIG_CTL1 = BSTOPIC + CTL1_ID + '/config'
 CTL1_STATE = BSTOPIC + CTL1_ID + '/state'
+NAME_CTL2 = MYs["ON_OFF"]["NAME_CTL2"]
+CTL2_ID = DEVICE_ID + '_' +  MYs["ON_OFF"]["CTL2_ID"]
+PIN_CTL2 = int(MYs["ON_OFF"]["PIN_CTL2"])
+CONFIG_CTL2 = BSTOPIC + CTL2_ID + '/config'
+CTL2_STATE = BSTOPIC + CTL2_ID + '/state'
 if verbose: # Troubleshooting print
     print("NAME_CTL1 = %s" % NAME_CTL1)
     print("CTL1_ID = %s" % CTL1_ID)
     print("PIN_CTL1 = %s" % PIN_CTL1)
     print("CONFIG_CTL1 = %s" % CONFIG_CTL1)
     print("CTL1_STATE = %s" % CTL1_STATE)
+    print("NAME_CTL2 = %s" % NAME_CTL2)
+    print("CTL2_ID = %s" % CTL2_ID)
+    print("PIN_CTL2 = %s" % PIN_CTL2)
+    print("CONFIG_CTL2 = %s" % CONFIG_CTL2)
+    print("CTL2_STATE = %s" % CTL2_STATE)
     print("===============================")
 
 # These are the GPIO's / SP ports / s/ns used for the temp/humid sensors.
@@ -922,8 +954,32 @@ payload_CTL1config = {
         "sw": "https://github.com/SirGoodenough/ThermoPI-Furnace",
         "cu": "https://github.com/SirGoodenough/ThermoPI-Furnace/blob/main/README.md"
     },
-    "payload_on": '1',
-    "payload_off": '0',
+    "payload_on": 'source1_control',
+    "payload_off": 'source1_release',
+    "frc_upd": False
+}
+
+payload_CTL2config = {
+    "name": NAME_CTL2,
+    "stat_t": CTL2_STATE,
+    "avty_t": LWT,
+    "pl_avail": "Online",
+    "pl_not_avail": "Offline",
+    "uniq_id": CTL2_ID,
+    "dev": {
+        "ids": [
+        D_ID,
+        DEVICE_ID
+        ],
+        "name": "ThermoPI Furnace",
+        'sa': AREA,
+        "mf": "SirGoodenough",
+        "mdl": "HomeAssistant Discovery for ThermoPI Furnace",
+        "sw": "https://github.com/SirGoodenough/ThermoPI-Furnace",
+        "cu": "https://github.com/SirGoodenough/ThermoPI-Furnace/blob/main/README.md"
+    },
+    "payload_on": 'source2_control',
+    "payload_off": 'source2_release',
     "frc_upd": False
 }
 
