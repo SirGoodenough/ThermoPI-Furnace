@@ -278,9 +278,9 @@ Replace `DEVICEID` with the last 6 hex digits of the Pi MAC, in uppercase. That 
 
 ## Home Assistant Code
 
-https://github.com/SirGoodenough/Home-Assistant-Config/blob/master/script2/pellet_script.yaml
-https://github.com/SirGoodenough/Home-Assistant-Config/blob/master/automation2/Pellet_A2.yaml
-https://github.com/SirGoodenough/Home-Assistant-Config/blob/master/blueprints/script/SirGoodenough/thermopi_furnace_control.yaml
+* https://github.com/SirGoodenough/Home-Assistant-Config/blob/master/script2/pellet_script.yaml
+* https://github.com/SirGoodenough/Home-Assistant-Config/blob/master/automation2/Pellet_A2.yaml
+* https://github.com/SirGoodenough/Home-Assistant-Config/blob/master/blueprints/script/SirGoodenough/thermopi_furnace_control.yaml
 
 ## Schematic
 
