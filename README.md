@@ -255,6 +255,14 @@ If you want to talk to the GPIO pin without a blueprint, publish to the same sta
 
 Payload `1` disables the pellet feed. Payload `0` leaves the feed under the stove's own control. In the sample secrets the Home Assistant entity is named "Pellet Stove Disable", so on means the feed is held off.
 
+The words `restart` and `reboot` are also accepted on that topic. Publish them with retain off. `restart` stops the script, and systemd starts it again about 10 seconds later. `reboot` stops the script and runs `sudo reboot`. Both allow the pellet feed again, because the script does that on the way out and again at startup. A retained `reboot` is ignored so a saved message cannot reboot the Pi on every connect.
+
+Reboot needs a passwordless sudo rule for the account in `thermoPIFurnace.service`. Replace `youruser` with that account:
+
+```text
+youruser ALL=(root) NOPASSWD: /usr/sbin/reboot, /sbin/reboot
+```
+
 Replace `DEVICEID` with the last 6 hex digits of the Pi MAC, in uppercase. That is the first piece of the `Logging ...` startup line, before the device name. `pel_stove_disable` is `CTL1_ID` in MYsecrets.yaml. Change it in the topic if you renamed that id.
 
 ```yaml

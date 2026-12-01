@@ -11,6 +11,7 @@ import uuid
 import random
 import glob
 import os
+import subprocess
 
 """
 2 Command line arguments available:
@@ -441,21 +442,89 @@ def mqttConnect():
     client.publish(CONFIG_CTL1, json.dumps(payload_CTL1config), 1, False)
     # Pellet-command subscribe runs in on_connect, including after a reconnect.
 
+# Turn an MQTT payload into a feed number or a script command.
+# 'restart' and 'reboot' are words. Everything else must be an integer.
+# A retained restart or reboot is ignored so a saved message cannot
+# reboot the Pi again every time the script connects.
+def readPelletCommand(_payload, _retain):
+    try:
+        _text = _payload.decode('utf-8').strip().lower()
+    except Exception:
+        return ('bad', None)
+    if _text in ('restart', 'reboot'):
+        if _retain:
+            return ('retained', _text)
+        return ('control', _text)
+    try:
+        return ('feed', int(_text))
+    except Exception:
+        return ('bad', _text)
+
 # MQTT message callback & Write GPIO to disable/enable pellet feed
 #  Thanks to help from http://www.steves-internet-guide.com/into-mqtt-python-client/
+# This runs on the MQTT thread. It must not exit the process from here.
+# A restart or reboot is only recorded. The main loop performs it.
 def on_message(_client, _userdata, _message):
+    global control_action
     _payload = _message.payload
     print('==> pellet command received: topic={0} payload={1} qos={2} retain={3}'.format(
         _message.topic, _payload, _message.qos, _message.retain))
 
-    try:
-        _result = int(_payload.decode('utf-8'))
-    except Exception as _e:
-        # Leave the GPIO unchanged when the payload is not 0, 1, or 10.
-        print('==> Subscriber error: ' + str(_e))
+    _kind, _value = readPelletCommand(_payload, _message.retain)
+    if _kind == 'retained':
+        print('==> ignoring retained {0} command so it cannot repeat on connect'.format(_value))
+        return
+    if _kind == 'control':
+        if control_action:
+            print('==> {0} already pending, ignoring {1}'.format(control_action, _value))
+            return
+        control_action = _value
+        print('==> {0} requested. Waiting for the sensor loop to stop.'.format(_value))
+        return
+    if _kind != 'feed':
+        # Leave the GPIO unchanged when the payload is not 0, 1, 10, restart, or reboot.
+        print('==> Subscriber error: payload is not a feed number or restart/reboot')
         return
 
-    disablePelletFeed(_result)
+    disablePelletFeed(_value)
+
+# Stop MQTT and pigpio the same way Ctrl-C does.
+# _reboot True also asks the Pi to reboot. The service account needs
+# passwordless sudo for the reboot command. systemd Restart=always
+# starts this script again about 10 seconds after it exits, including
+# when a requested reboot is rejected.
+def leaveProgram(_reboot):
+    print('Closing MQTT.')
+    disablePelletFeed(10)  # Startup and shutdown both allow the pellet feed
+    time.sleep(.5)
+    try:
+        client.publish(LWT, 'Offline', 1, True)
+        time.sleep(1)
+        client.unsubscribe(state_topic[0])
+        client.loop_stop()
+        client.disconnect()
+    except Exception as _e:
+        print('MQTT close failed: {0}'.format(_e))
+    try:
+        pi.stop()  # Stop pigpio
+    except Exception as _e:
+        print('pigpio stop failed: {0}'.format(_e))
+    if _reboot:
+        print('Rebooting the Pi.')
+        _rc = subprocess.call(['sudo', 'reboot'])
+        print('reboot returned {0}. Exiting so systemd can restart the script if the Pi is still up.'.format(_rc))
+    sys.exit(0)
+
+# Sleep between sensors, but wake about once a second so restart or
+# reboot does not wait for the whole LOOP delay.
+def waitOrStop():
+    _wait = float(LOOP)
+    while _wait > 0:
+        if control_action:
+            return
+        _step = 1.0 if _wait > 1.0 else _wait
+        time.sleep(_step)
+        _wait -= _step
 
 # Read parameters from MYsecrets.yaml
 LOOP = MYs["MAIN"]["LOOP"]
@@ -868,6 +937,7 @@ temp = 0.0
 humidity = 0.0
 
 count = 0 # set loop counter
+control_action = None  # 'restart' or 'reboot' when MQTT asks the main loop to stop
 
 pgioInit() # Initialize pigpio library
 
@@ -877,6 +947,8 @@ mqttConnect() # Connect to MQTT and publish the discovery messages for HA, then 
 try:
     count = 0
     while count < 7:
+        if control_action:
+            break
         if count > 5:  # Reset the loop
             count = 0
         count += 1
@@ -892,19 +964,18 @@ try:
         else:
             tempHumid()
         mqttSend()
-        time.sleep(LOOP)
+        waitOrStop()
 
 except KeyboardInterrupt:
     print(' Keyboard Interrupt. Closing MQTT.')
-    disablePelletFeed(10)  # Ensure pellet feed is set to normal at interrupt
-    time.sleep(.5)
-    client.publish(LWT, 'Offline', 1, True)
-    time.sleep(1)
-    client.unsubscribe(state_topic[0])
-    client.loop_stop()
-    client.disconnect()
-    pi.stop() # Stop pigpio
-    sys.exit()
+    leaveProgram(False)
+
+if control_action == 'reboot':
+    print('MQTT reboot requested.')
+    leaveProgram(True)
+if control_action == 'restart':
+    print('MQTT restart requested. systemd will start the script again.')
+    leaveProgram(False)
 
 '''
 <<<===============================<<<
