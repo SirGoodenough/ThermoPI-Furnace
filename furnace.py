@@ -12,6 +12,7 @@ import random
 import glob
 import os
 import subprocess
+import threading
 
 """
 2 Command line arguments available:
@@ -68,6 +69,7 @@ def pgioInit():
         pi.set_pull_up_down(_pin, pigpio.PUD_DOWN)
     setHeatSource(0, 'release_force')
     setHeatSource(1, 'release_force')
+    setupStatusInputs()
 
 # Reading one wire file
 def read_temp_raw(_device_file):
@@ -382,6 +384,8 @@ def on_connect(_client, _userdata, _flags, _rc):
                 _topic, _sub_rc, mqtt.error_string(_sub_rc)))
         else:
             print('MQTT subscribing to {0} qos 2, mid {1}'.format(_topic, _mid))
+    # Publish the current status so Home Assistant has a value before the first change.
+    publishStatus(True)
 
 def on_subscribe(_client, _userdata, _mid, _granted_qos):
     _rejected = [q for q in _granted_qos if q not in (0, 1, 2)]
@@ -451,6 +455,8 @@ def mqttConnect():
 
     client.publish(CONFIG_CTL1, json.dumps(payload_CTL1config), 1, False)
     client.publish(CONFIG_CTL2, json.dumps(payload_CTL2config), 1, False)
+    for _config, _payload in payload_STATUSconfig:
+        client.publish(_config, json.dumps(_payload), 1, True)
     # Heat-source subscribe runs in on_connect, including after a reconnect.
 
 # Words accepted on either heat-source state topic.
@@ -508,6 +514,107 @@ def on_message(_client, _userdata, _message):
 
     setHeatSource(_value[0], _value[1])
 
+# status1 through status4 report on or off. status5 reports high or low.
+# A GPIO level of 1 is on or high. A level of 0 is off or low.
+def statusValue(_index, _level):
+    if _index == 4:
+        return 'high' if _level == 1 else 'low'
+    return 'on' if _level == 1 else 'off'
+
+def readStatusWords():
+    global status1
+    global status2
+    global status3
+    global status4
+    global status5
+
+    _pins = (PIN_STATUS1, PIN_STATUS2, PIN_STATUS3, PIN_STATUS4, PIN_STATUS5)
+    _words = []
+    for _index, _pin in enumerate(_pins):
+        _level = pi.read(_pin)
+        if _level not in (0, 1):
+            print('==> status{0} GPIO {1} read failed: {2}'.format(_index + 1, _pin, _level))
+            return None
+        _words.append(statusValue(_index, _level))
+    status1, status2, status3, status4, status5 = _words
+    return _words
+
+def statusPayload():
+    return {
+        NAME_STATUS1: status1,
+        NAME_STATUS2: status2,
+        NAME_STATUS3: status3,
+        NAME_STATUS4: status4,
+        NAME_STATUS5: status5,
+    }
+
+# Publish one JSON object when any status input changes.
+# _force is used at connect so Home Assistant gets the current values.
+def publishStatus(_force=False):
+    global status_sent
+    global status_last_publish
+
+    _words = readStatusWords()
+    if _words is None:
+        return
+    if not _force and _words == status_sent:
+        return
+    # The name list is already used for the sensor pins, so do not call list().
+    status_sent = _words[:]
+    status_last_publish = time.time()
+    _body = json.dumps(statusPayload())
+    (_pub_rc, _mid) = client.publish(STATUS_STATE, _body, 1, True)
+    if _pub_rc == mqtt.MQTT_ERR_SUCCESS or _pub_rc == mqtt.MQTT_ERR_NO_CONN:
+        print('==> status {0}'.format(_body))
+    else:
+        print('==> status publish failed, result {0}: {1}'.format(
+            _pub_rc, mqtt.error_string(_pub_rc)))
+
+def armStatusTimer(_delay, _callback):
+    global status_timer
+    if status_timer is not None:
+        status_timer.cancel()
+    status_timer = threading.Timer(_delay, _callback)
+    status_timer.daemon = True
+    status_timer.start()
+
+def considerStatus():
+    # Read again at send time so a held message uses the pins as they are now.
+    _words = readStatusWords()
+    if _words is None or _words == status_sent:
+        return
+    _wait = STATUS_MIN_INTERVAL - (time.time() - status_last_publish)
+    if _wait > 0:
+        armStatusTimer(_wait, considerStatus)
+        return
+    publishStatus()
+
+def onStatusEdge(_gpio, _level, _tick):
+    if _level not in (0, 1):
+        return
+    # One second of quiet accepts the change. A later edge starts that wait over.
+    # considerStatus then keeps status packets at least 3 seconds apart.
+    armStatusTimer(STATUS_DEBOUNCE_SECONDS, considerStatus)
+
+def setupStatusInputs():
+    global status_callbacks
+
+    _pins = (PIN_STATUS1, PIN_STATUS2, PIN_STATUS3, PIN_STATUS4, PIN_STATUS5)
+    status_callbacks = []
+    for _pin in _pins:
+        pi.set_mode(_pin, pigpio.INPUT)
+        pi.set_pull_up_down(_pin, pigpio.PUD_DOWN)
+        status_callbacks.append(pi.callback(_pin, pigpio.EITHER_EDGE, onStatusEdge))
+
+def cancelStatusCallbacks():
+    global status_timer
+    if status_timer is not None:
+        status_timer.cancel()
+        status_timer = None
+    for _callback in status_callbacks:
+        _callback.cancel()
+    status_callbacks.clear()
+
 # Stop MQTT and pigpio the same way Ctrl-C does.
 # _reboot True also asks the Pi to reboot. The service account needs
 # passwordless sudo for the reboot command. systemd Restart=always
@@ -517,6 +624,7 @@ def leaveProgram(_reboot):
     print('Closing MQTT.')
     setHeatSource(0, 'release_force')  # Startup and shutdown release both heat sources
     setHeatSource(1, 'release_force')
+    cancelStatusCallbacks()
     time.sleep(.5)
     try:
         client.publish(LWT, 'Offline', 1, True)
@@ -703,6 +811,30 @@ CTL2_ID = DEVICE_ID + '_' +  MYs["ON_OFF"]["CTL2_ID"]
 PIN_CTL2 = int(MYs["ON_OFF"]["PIN_CTL2"])
 CONFIG_CTL2 = BSTOPIC + CTL2_ID + '/config'
 CTL2_STATE = BSTOPIC + CTL2_ID + '/state'
+NAME_STATUS1 = MYs["STATUS"]["NAME_STATUS1"]
+PIN_STATUS1 = int(MYs["STATUS"]["PIN_STATUS1"])
+NAME_STATUS2 = MYs["STATUS"]["NAME_STATUS2"]
+PIN_STATUS2 = int(MYs["STATUS"]["PIN_STATUS2"])
+NAME_STATUS3 = MYs["STATUS"]["NAME_STATUS3"]
+PIN_STATUS3 = int(MYs["STATUS"]["PIN_STATUS3"])
+NAME_STATUS4 = MYs["STATUS"]["NAME_STATUS4"]
+PIN_STATUS4 = int(MYs["STATUS"]["PIN_STATUS4"])
+NAME_STATUS5 = MYs["STATUS"]["NAME_STATUS5"]
+PIN_STATUS5 = int(MYs["STATUS"]["PIN_STATUS5"])
+STATUS_STATE = TOPIC + DEVICE_ID + '_status/state'
+status1 = 'off'
+status2 = 'off'
+status3 = 'off'
+status4 = 'off'
+status5 = 'low'
+status_sent = None
+status_callbacks = []
+status_timer = None
+status_last_publish = 0.0
+# A new level must stay put this long before it counts as a change.
+STATUS_DEBOUNCE_SECONDS = 1.0
+# Change-driven status MQTT messages are sent no closer together than this.
+STATUS_MIN_INTERVAL = 3.0
 if verbose: # Troubleshooting print
     print("NAME_CTL1 = %s" % NAME_CTL1)
     print("CTL1_ID = %s" % CTL1_ID)
@@ -714,6 +846,12 @@ if verbose: # Troubleshooting print
     print("PIN_CTL2 = %s" % PIN_CTL2)
     print("CONFIG_CTL2 = %s" % CONFIG_CTL2)
     print("CTL2_STATE = %s" % CTL2_STATE)
+    print("NAME_STATUS1 = %s PIN_STATUS1 = %s" % (NAME_STATUS1, PIN_STATUS1))
+    print("NAME_STATUS2 = %s PIN_STATUS2 = %s" % (NAME_STATUS2, PIN_STATUS2))
+    print("NAME_STATUS3 = %s PIN_STATUS3 = %s" % (NAME_STATUS3, PIN_STATUS3))
+    print("NAME_STATUS4 = %s PIN_STATUS4 = %s" % (NAME_STATUS4, PIN_STATUS4))
+    print("NAME_STATUS5 = %s PIN_STATUS5 = %s" % (NAME_STATUS5, PIN_STATUS5))
+    print("STATUS_STATE = %s" % STATUS_STATE)
     print("===============================")
 
 # These are the GPIO's / SP ports / s/ns used for the temp/humid sensors.
@@ -983,6 +1121,41 @@ payload_CTL2config = {
     "frc_upd": False
 }
 
+# Five Home Assistant entities share one JSON state topic.
+# status1-4 are binary sensors (on/off). status5 is Fan_Speed (low/high).
+_status_names = (NAME_STATUS1, NAME_STATUS2, NAME_STATUS3, NAME_STATUS4, NAME_STATUS5)
+payload_STATUSconfig = []
+for _index, _name in enumerate(_status_names):
+    _fan = _index == 4
+    _base = TOPIC if _fan else BSTOPIC
+    _config = _base + DEVICE_ID + '_status{0}/config'.format(_index + 1)
+    _payload = {
+        "name": _name,
+        "stat_t": STATUS_STATE,
+        "avty_t": LWT,
+        "pl_avail": "Online",
+        "pl_not_avail": "Offline",
+        "uniq_id": DEVICE_ID + '_status{0}'.format(_index + 1),
+        "dev": {
+            "ids": [
+            D_ID,
+            DEVICE_ID
+            ],
+            "name": "ThermoPI Furnace",
+            'sa': AREA,
+            "mf": "SirGoodenough",
+            "mdl": "HomeAssistant Discovery for ThermoPI Furnace",
+            "sw": "https://github.com/SirGoodenough/ThermoPI-Furnace",
+            "cu": "https://github.com/SirGoodenough/ThermoPI-Furnace/blob/main/README.md"
+        },
+        "val_tpl": "{{ value_json['" + _name + "'] }}",
+        "frc_upd": True
+    }
+    if not _fan:
+        _payload["payload_on"] = "on"
+        _payload["payload_off"] = "off"
+    payload_STATUSconfig.append((_config, _payload))
+
 # Log Message to start
 print('Logging {0} sensor measurements every {1} seconds.'.format(D_ID, LOOP))
 print('Home Assistant expires a sensor after {0} seconds.'.format(EXPIRE_AFTER))
@@ -1020,6 +1193,10 @@ try:
         else:
             tempHumid()
         mqttSend()
+        # count 6 is the last sensor in a full pass. Send status even if
+        # none of the inputs changed. Changes still publish on their own.
+        if count == 6:
+            publishStatus(True)
         waitOrStop()
 
 except KeyboardInterrupt:
