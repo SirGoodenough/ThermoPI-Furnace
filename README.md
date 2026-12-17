@@ -293,6 +293,8 @@ This is roughly the circuit used with this program:
 
 ThermoPI-Furnace is by SirGoodenough. Grok helped with the MQTT reconnect, sensor-loop, and heat-source control changes.
 
+Licensed under [Creative Commons Attribution-NonCommercial 4.0 International](https://creativecommons.org/licenses/by-nc/4.0/).
+
 ## Contact Links
 
 + [Discord WhatAreWeFixingToday](https://discord.gg/Uhmhu3B)
