@@ -269,6 +269,8 @@ The words `restart` and `reboot` are also accepted on either topic. Publish them
 
 Five more GPIO pins are inputs. They share one MQTT JSON message, published when any input changes and again each time the program connects. A change that does not stay steady for 1 second is ignored as contact bounce. Status messages from a pin change are sent no more often than every 3 seconds. The current status is also sent once each time the six temperature sensors finish a pass, whether or not an input changed. A high pin is `on` for the first four and `high` for the fan. A low pin is `off` or `low`. The sample pins are in one row of the header: GPIO 5, 6, 13, 19, and 26 (physical pins 29, 31, 33, 35, and 37). Names and pins are `NAME_STATUS1` through `NAME_STATUS5` and `PIN_STATUS1` through `PIN_STATUS5` in MYsecrets.yaml. Home Assistant sees `Pellet_Feed`, `Wood`, `Wood_Fan`, `Oil`, and `Fan_Speed`.
 
+A Home Assistant dashboard tied to this project is available from [Furnace-Status-Card](https://github.com/SirGoodenough/Furnace-Status-Card). It is written for the sensors this program publishes: `Pellet_Feed`, `Wood`, `Wood_Fan`, `Oil`, and `Fan_Speed`, plus the oil and wood enable sensors.
+
 Reboot needs a passwordless sudo rule for the account in `thermoPIFurnace.service`. Replace `youruser` with that account:
 
 ```text
